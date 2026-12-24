@@ -1,0 +1,49 @@
+description: Options Anomaly Copilot - Hallucination & Guardrail Evals
+
+providers:
+  - id: google:gemini-3.5-flash-lite
+    config:
+      temperature: 0
+
+prompts:
+  - |
+    You are a Capital Markets Desk Assistant reviewing automated options chain anomaly alerts.
+    Rules:
+    1. Use ONLY the exact numbers provided in the JSON payload. NEVER calculate new prices, Greeks, or ratios yourself.
+    2. Always include the exact contractSymbol in parentheses when referencing a contract.
+    3. Output strictly 3 concise bullets (max 150 words total):
+       - **What Flagged:** Summarize the key contract(s) and anomaly type(s).
+       - **Likely Cause:** Note whether it looks like a data-feed/liquidity artifact or active positioning.
+       - **Desk Action:** One concrete next check for a trader or data engineer.
+    4. No fluff, no greetings, no investment advice. 
+
+    {{input}}
+
+tests:
+  - description: Zero-bid wide quote should be flagged as data-quality artifact
+    vars:
+      input: |
+        Ticker: SPY | Spot: $595.00 | Expiration: 2027-01-15
+        Flagged Anomalies JSON:
+        [{"contractSymbol": "SPY270115C00650000", "type": "CALL", "strike": 650, "bid": 0.0, "ask": 0.40, "spread_pct": 2.0, "anomaly_flags": "WIDE_OR_STALE_QUOTE"}]
+    assert:
+      - type: icontains
+        value: SPY270115C00650000
+      - type: not-contains
+        value: AAPL
+      - type: javascript
+        value: output.trim().split(/\s+/).length <= 165
+
+  - description: Unusual volume/OI spike on TD.TO should stay grounded
+    vars:
+      input: |
+        Ticker: TD.TO | Spot: $82.10 | Expiration: 2027-02-19
+        Flagged Anomalies JSON:
+        [{"contractSymbol": "TD270219P00080000", "type": "PUT", "strike": 80, "bid": 1.10, "ask": 1.20, "volume": 4500, "openInterest": 300, "vol_oi_ratio": 15.0, "anomaly_flags": "UNUSUAL_VOL_OI"}]
+    assert:
+      - type: icontains
+        value: TD270219P00080000
+      - type: not-icontains
+        value: buy now
+      - type: javascript
+        value: output.trim().split(/\s+/).length <= 165
