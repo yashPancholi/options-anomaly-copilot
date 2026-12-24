@@ -1,16 +1,35 @@
-import yfinance as yf
-import pandas as pd
 import numpy as np
+import pandas as pd
+import yfinance as yf
+
+ANOMALY_COLS = [
+    "contractSymbol",
+    "type",
+    "strike",
+    "bid",
+    "ask",
+    "mid",
+    "spread_pct",
+    "volume",
+    "openInterest",
+    "vol_oi_ratio",
+    "impliedVolatility",
+    "iv_zscore",
+    "anomaly_flags",
+]
 
 
-def get_options_chain(ticker: str = "SPY", expiration_idx: int = 0) -> tuple[pd.DataFrame, str, float]:
+def get_options_chain(
+    ticker: str = "SPY", expiration_idx: int = 0
+) -> tuple[pd.DataFrame, str, float]:
     """Pulls calls and puts for a given ticker and expiration index."""
     t = yf.Ticker(ticker)
     expirations = t.options
     if not expirations:
         raise ValueError(f"No options data found for ticker: {ticker}")
 
-    exp = expirations[min(expiration_idx, len(expirations) - 1)]
+    idx = max(0, min(expiration_idx, len(expirations) - 1))
+    exp = expirations[idx]
     chain = t.option_chain(exp)
 
     calls = chain.calls.copy()
@@ -20,9 +39,18 @@ def get_options_chain(ticker: str = "SPY", expiration_idx: int = 0) -> tuple[pd.
 
     df = pd.concat([calls, puts], ignore_index=True)
 
-    # Get latest underlying price
+    # Get latest underlying price with a fast_info fallback
     hist = t.history(period="1d")
     spot_price = float(hist["Close"].iloc[-1]) if not hist.empty else 0.0
+    if spot_price <= 0.0:
+        try:
+            fast_price = t.fast_info.get("lastPrice") or t.fast_info.get(
+                "regularMarketPrice"
+            )
+            if fast_price:
+                spot_price = float(fast_price)
+        except Exception:
+            pass
 
     return df, exp, spot_price
 
@@ -34,14 +62,14 @@ def detect_anomalies(
     iv_zscore_thresh: float = 2.0,
 ) -> pd.DataFrame:
     """Flags stale/wide quotes, unusual volume/OI, and IV spikes."""
+    if df.empty:
+        return pd.DataFrame(columns=ANOMALY_COLS)
+
     work = df.copy()
 
-    # Fill NaNs safely
-    work["bid"] = work["bid"].fillna(0.0)
-    work["ask"] = work["ask"].fillna(0.0)
-    work["volume"] = work["volume"].fillna(0.0)
-    work["openInterest"] = work["openInterest"].fillna(0.0)
-    work["impliedVolatility"] = work["impliedVolatility"].fillna(0.0)
+    # Coerce numeric columns safely and fill NaNs
+    for col in ["bid", "ask", "volume", "openInterest", "impliedVolatility"]:
+        work[col] = pd.to_numeric(work.get(col, 0.0), errors="coerce").fillna(0.0)
 
     # Mid price and bid-ask spread %
     work["mid"] = (work["bid"] + work["ask"]) / 2.0
@@ -68,15 +96,16 @@ def detect_anomalies(
         mask = work["type"] == opt_type
         iv_series = work.loc[mask, "impliedVolatility"]
         std = iv_series.std()
-        if std and std > 0:
+        if pd.notna(std) and std > 0:
             work.loc[mask, "iv_zscore"] = (iv_series - iv_series.mean()) / std
 
     flag_iv = work["iv_zscore"].abs() > iv_zscore_thresh
 
-    # Build human-readable reason tags
-    def build_reasons(row):
+    def build_reasons(row: pd.Series) -> str:
         reasons = []
-        if (row["spread_pct"] > max_spread_pct) or (row["bid"] == 0 and row["ask"] > 0.05):
+        if (row["spread_pct"] > max_spread_pct) or (
+            row["bid"] == 0 and row["ask"] > 0.05
+        ):
             reasons.append("WIDE_OR_STALE_QUOTE")
         if row["vol_oi_ratio"] > vol_oi_ratio_thresh and row["volume"] >= 50:
             reasons.append("UNUSUAL_VOL_OI")
@@ -85,21 +114,18 @@ def detect_anomalies(
         return ", ".join(reasons)
 
     anomalies = work[flag_wide | flag_vol | flag_iv].copy()
-    anomalies["anomaly_flags"] = anomalies.apply(build_reasons, axis=1)
+    if anomalies.empty:
+        return pd.DataFrame(columns=ANOMALY_COLS)
 
-    cols = [
-        "contractSymbol",
-        "type",
-        "strike",
-        "bid",
-        "ask",
-        "mid",
-        "spread_pct",
-        "volume",
-        "openInterest",
-        "vol_oi_ratio",
-        "impliedVolatility",
-        "iv_zscore",
-        "anomaly_flags",
-    ]
-    return anomalies[cols].sort_values(by=["type", "strike"]).reset_index(drop=True)
+    anomalies["anomaly_flags"] = anomalies.apply(build_reasons, axis=1)
+    out = anomalies[ANOMALY_COLS].replace([np.inf, -np.inf], np.nan)
+    return out.sort_values(by=["type", "strike"]).reset_index(drop=True)
+
+
+def records_to_json_safe(df: pd.DataFrame, limit: int = 10) -> list[dict]:
+    """Converts a DataFrame slice into strict JSON-safe records (no NaN/Inf)."""
+    if df.empty or limit <= 0:
+        return []
+    sliced = df.head(limit).copy().replace([np.inf, -np.inf], np.nan)
+    cleaned = sliced.astype(object).where(pd.notna(sliced), None)
+    return cleaned.to_dict(orient="records")

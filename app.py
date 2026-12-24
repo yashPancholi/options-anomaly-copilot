@@ -1,5 +1,6 @@
 import streamlit as st
-from data_engine import get_options_chain, detect_anomalies
+from agent import run_anomaly_brief
+from data_engine import detect_anomalies, get_options_chain, records_to_json_safe
 
 st.set_page_config(page_title="Options Anomaly Copilot", layout="wide")
 st.title("Options & Volatility Anomaly Copilot")
@@ -16,7 +17,9 @@ for key, default in [
 with st.sidebar:
     st.header("Parameters")
     ticker = st.text_input("Ticker", value="SPY").upper().strip()
-    exp_idx = st.number_input("Expiration Index (0 = nearest)", min_value=0, max_value=10, value=0)
+    exp_idx = st.number_input(
+        "Expiration Index (0 = nearest)", min_value=0, max_value=10, value=0
+    )
     max_spread = st.slider("Max Bid-Ask Spread %", 0.05, 0.50, 0.15, 0.05)
     vol_oi_thresh = st.slider("Min Volume / OI Ratio", 1.0, 10.0, 3.0, 0.5)
     iv_z_thresh = st.slider("IV Z-Score Threshold", 1.0, 4.0, 2.0, 0.25)
@@ -25,7 +28,7 @@ with st.sidebar:
 if run_btn:
     with st.spinner(f"Fetching options chain for {ticker}..."):
         try:
-            df, exp, spot = get_options_chain(ticker, exp_idx)
+            df, exp, spot = get_options_chain(ticker, int(exp_idx))
             anomalies = detect_anomalies(df, max_spread, vol_oi_thresh, iv_z_thresh)
             st.session_state.scan_data = {
                 "ticker": ticker,
@@ -51,12 +54,11 @@ if scan is not None:
     st.dataframe(anomalies, use_container_width=True)
 
     st.divider()
-    st.subheader("Milestone 2: LangGraph Desk Break Brief")
+    st.subheader("Milestone 2: LangGraph Desk Brief")
     if st.button("Generate AI Desk Brief"):
-        from agent import run_anomaly_brief
         with st.spinner("Running LangGraph analyst + guardrail nodes..."):
             try:
-                records = anomalies.head(10).to_dict(orient="records")
+                records = records_to_json_safe(anomalies, limit=10)
                 st.session_state.brief_result = run_anomaly_brief(
                     scan["ticker"], scan["spot"], scan["exp"], records
                 )
@@ -70,7 +72,14 @@ if scan is not None:
     if st.session_state.brief_result:
         res = st.session_state.brief_result
         st.markdown(res["brief"])
-        if res["guardrail_passed"]:
-            st.success(f"Guardrail Check: {res['guardrail_notes']}")
+        passed = bool(res.get("guardrail_passed"))
+        retries = res.get("retries", 0)
+        notes = res.get("guardrail_notes") or (
+            "Passed exact contractSymbol and payload checks."
+            if passed
+            else "Fallback brief used after retry limit."
+        )
+        if passed:
+            st.success(f"Guardrail Check: {notes} (retries: {retries})")
         else:
-            st.warning(f"Guardrail Check: {res['guardrail_notes']}")
+            st.warning(f"Guardrail Check: {notes} (retries: {retries})")
