@@ -1,0 +1,22 @@
+# Secrets & local env
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Virtual environments (if used outside Codespaces defaults)
+.venv/
+venv/
+
+# promptfoo local artifacts
+.promptfoo/
+promptfoo-report.html
+evals/results*.json
+
+# OS noise
+.DS_Store
