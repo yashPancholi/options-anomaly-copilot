@@ -1,6 +1,21 @@
+"""
+What this does: Fetches options-chain data and flags unusual quotes, volume spikes,
+and implied-volatility outliers.
+Why it exists: Raw option chains contain missing values, wide spreads, and noisy
+rows that need deterministic math and clean JSON records before the AI ever sees them.
+Analogy: A market-data inspector that sorts, scores, and stamps every row before
+handing a receipt-ready stack to the analyst.
+"""
+
+from __future__ import annotations
+
+import logging
+
 import numpy as np
 import pandas as pd
 import yfinance as yf
+
+logger = logging.getLogger(__name__)
 
 ANOMALY_COLS = [
     "contractSymbol",
@@ -49,8 +64,8 @@ def get_options_chain(
             )
             if fast_price:
                 spot_price = float(fast_price)
-        except Exception:
-            pass
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            logger.debug("fast_info spot fallback failed for %s: %s", ticker, exc)
 
     return df, exp, spot_price
 
