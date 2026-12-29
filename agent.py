@@ -160,16 +160,23 @@ def _parse_candidate(
         return None, f"Schema validation failed: {exc.errors()[0]['msg']}"
 
 
-def _build_default_openai_runner(model_name: str | None = None) -> LLMRunner:
-    """Default LangChain/OpenAI structured-JSON runner when no custom runner is passed."""
-    model = model_name or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+def _build_default_gemini_runner(model_name: str | None = None) -> LLMRunner:
+    """Default LangChain/Gemini structured-JSON runner when no custom runner is passed."""
+    model = model_name or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+    api_key = os.getenv("GOOGLE_API_KEY")
 
     def _runner(prompt: str, system_prompt: str) -> dict[str, Any]:
         from langchain_core.messages import HumanMessage, SystemMessage
-        from langchain_openai import ChatOpenAI
+        from langchain_google_genai import ChatGoogleGenerativeAI
 
-        llm = ChatOpenAI(model=model, temperature=0).bind(
-            response_format={"type": "json_object"}
+        if not api_key:
+            raise RuntimeError("Missing GOOGLE_API_KEY in environment.")
+
+        llm = ChatGoogleGenerativeAI(
+            model=model,
+            temperature=0,
+            api_key=api_key,
+            model_kwargs={"response_mime_type": "application/json"},
         )
         response = llm.invoke(
             [
@@ -182,7 +189,13 @@ def _build_default_openai_runner(model_name: str | None = None) -> LLMRunner:
             if isinstance(response.content, str)
             else json.dumps(response.content)
         )
-        return json.loads(content)
+        cleaned = content.strip()
+        if cleaned.startswith("```"):
+            lines = [
+                line for line in cleaned.splitlines() if not line.startswith("```")
+            ]
+            cleaned = "\n".join(lines).strip()
+        return json.loads(cleaned)
 
     return _runner
 
@@ -394,7 +407,7 @@ def run_copilot(
         "ticker": ticker.strip().upper(),
         "rows": rows,
         "max_retries": max_retries,
-        "llm_runner": llm_runner or _build_default_openai_runner(),
+        "llm_runner": llm_runner or _build_default_gemini_runner(),
     }
     final_state = _COMPILED_GRAPH.invoke(initial_state)
     return final_state["summary"], final_state["receipt"]
