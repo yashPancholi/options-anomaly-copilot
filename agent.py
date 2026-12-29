@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, TypedDict
@@ -151,6 +152,8 @@ def _parse_candidate(
             return None, f"Invalid JSON from model: {exc}"
     elif isinstance(raw, dict):
         payload = raw
+    elif isinstance(raw, list) and len(raw) == 1 and isinstance(raw[0], (dict, str)):
+        return _parse_candidate(raw[0])
     else:
         return None, f"Unsupported model output type: {type(raw).__name__}"
 
@@ -160,10 +163,86 @@ def _parse_candidate(
         return None, f"Schema validation failed: {exc.errors()[0]['msg']}"
 
 
+_MODEL_CACHE_TTL_SECONDS = 3600.0
+_DISCOVERED_MODEL_CACHE: dict[str, tuple[float, list[str]]] = {}
+_MODEL_PREFERENCE_ORDER: tuple[str, ...] = ("flash-lite", "flash", "pro")
+
+
+def _rank_gemini_models(model_ids: Sequence[str]) -> list[str]:
+    """Rank discovered Gemini models with fast tiers first and newer IDs ahead."""
+    candidates = [
+        m.removeprefix("models/")
+        for m in model_ids
+        if "gemini" in m.lower() and "embedding" not in m.lower()
+    ]
+    grouped: dict[tuple[int, int], list[str]] = {}
+    for name in sorted(set(candidates)):
+        lower = name.lower()
+        tier = next(
+            (i for i, token in enumerate(_MODEL_PREFERENCE_ORDER) if token in lower),
+            len(_MODEL_PREFERENCE_ORDER),
+        )
+        is_preview = 1 if ("preview" in lower or "exp" in lower) else 0
+        grouped.setdefault((tier, is_preview), []).append(name)
+
+    ordered: list[str] = []
+    for key in sorted(grouped):
+        ordered.extend(reversed(grouped[key]))
+    return ordered
+
+
+def resolve_gemini_models(
+    api_key: str,
+    *,
+    explicit_model: str | None = None,
+    force_refresh: bool = False,
+) -> list[str]:
+    """Resolve candidate Gemini models: explicit/env override first, then cached discovery."""
+    env_model = (
+        explicit_model or os.getenv("GEMINI_MODEL") or os.getenv("GOOGLE_MODEL") or ""
+    ).strip()
+
+    now = time.monotonic()
+    cache_key = api_key[-8:]
+    cached = _DISCOVERED_MODEL_CACHE.get(cache_key)
+
+    if not force_refresh and cached and (now - cached[0]) < _MODEL_CACHE_TTL_SECONDS:
+        discovered = list(cached[1])
+    else:
+        try:
+            from google import genai
+
+            client = genai.Client(api_key=api_key)
+            names: list[str] = []
+            for model in client.models.list():
+                actions = getattr(model, "supported_actions", None) or []
+                if not actions or "generateContent" in actions:
+                    raw_name = getattr(model, "name", "") or ""
+                    if raw_name:
+                        names.append(raw_name)
+            discovered = _rank_gemini_models(names)
+            if discovered:
+                _DISCOVERED_MODEL_CACHE[cache_key] = (now, discovered)
+        except (RuntimeError, ValueError, TypeError, OSError):
+            discovered = list(cached[1]) if cached else []
+
+    candidates: list[str] = []
+    if env_model:
+        candidates.append(env_model.removeprefix("models/"))
+    for name in discovered:
+        if name not in candidates:
+            candidates.append(name)
+
+    if not candidates:
+        raise RuntimeError(
+            "Could not discover any Gemini models; set GEMINI_MODEL explicitly."
+        )
+    return candidates
+
+
 def _build_default_gemini_runner(model_name: str | None = None) -> LLMRunner:
-    """Default LangChain/Gemini structured-JSON runner when no custom runner is passed."""
-    model = model_name or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-    api_key = os.getenv("GOOGLE_API_KEY")
+    """Default LangChain/Gemini runner using live model discovery and 404 fallback."""
+    api_key = (os.getenv("GOOGLE_API_KEY") or "").strip()
 
     def _runner(prompt: str, system_prompt: str) -> dict[str, Any]:
         from langchain_core.messages import HumanMessage, SystemMessage
@@ -172,30 +251,82 @@ def _build_default_gemini_runner(model_name: str | None = None) -> LLMRunner:
         if not api_key:
             raise RuntimeError("Missing GOOGLE_API_KEY in environment.")
 
-        llm = ChatGoogleGenerativeAI(
-            model=model,
-            temperature=0,
-            api_key=api_key,
-            model_kwargs={"response_mime_type": "application/json"},
-        )
-        response = llm.invoke(
-            [
-                SystemMessage(content=system_prompt),
-                HumanMessage(content=prompt),
-            ]
-        )
-        content = (
-            response.content
-            if isinstance(response.content, str)
-            else json.dumps(response.content)
-        )
-        cleaned = content.strip()
-        if cleaned.startswith("```"):
-            lines = [
-                line for line in cleaned.splitlines() if not line.startswith("```")
-            ]
-            cleaned = "\n".join(lines).strip()
-        return json.loads(cleaned)
+        candidates = resolve_gemini_models(api_key, explicit_model=model_name)
+        last_err: Exception | None = None
+
+        for refreshed in (False, True):
+            if refreshed:
+                candidates = resolve_gemini_models(
+                    api_key, explicit_model=model_name, force_refresh=True
+                )
+            for candidate in candidates:
+                try:
+                    llm = ChatGoogleGenerativeAI(
+                        model=candidate,
+                        temperature=0,
+                        api_key=api_key,
+                        model_kwargs={"response_mime_type": "application/json"},
+                    )
+                    response = llm.invoke(
+                        [
+                            SystemMessage(content=system_prompt),
+                            HumanMessage(content=prompt),
+                        ]
+                    )
+                    raw_content = response.content
+                    if isinstance(raw_content, str):
+                        text = raw_content
+                    elif isinstance(raw_content, list):
+                        parts: list[str] = []
+                        for block in raw_content:
+                            if isinstance(block, str):
+                                parts.append(block)
+                            elif isinstance(block, dict):
+                                if block.get("type") == "thinking":
+                                    continue
+                                if isinstance(block.get("text"), str):
+                                    parts.append(block["text"])
+                        text = "\n".join(parts)
+                    else:
+                        text = json.dumps(raw_content)
+
+                    cleaned = text.strip()
+                    if not cleaned:
+                        raise ValueError("Gemini returned empty text content.")
+                    if cleaned.startswith("```"):
+                        lines = [
+                            line
+                            for line in cleaned.splitlines()
+                            if not line.startswith("```")
+                        ]
+                        cleaned = "\n".join(lines).strip()
+                    parsed = json.loads(cleaned)
+                    if (
+                        isinstance(parsed, list)
+                        and len(parsed) == 1
+                        and isinstance(parsed[0], dict)
+                    ):
+                        return parsed[0]
+                    if not isinstance(parsed, dict):
+                        raise TypeError(
+                            f"Expected JSON object from Gemini, got {type(parsed).__name__}."
+                        )
+                    return parsed
+                except (RuntimeError, ValueError, TypeError, OSError) as exc:
+                    last_err = exc
+                    msg = str(exc)
+                    is_not_found = (
+                        "404" in msg
+                        or "NOT_FOUND" in msg
+                        or "ModelNotFound" in type(exc).__name__
+                    )
+                    if is_not_found:
+                        continue
+                    raise
+
+        if last_err is not None:
+            raise last_err
+        raise RuntimeError("No Gemini model succeeded.")
 
     return _runner
 
@@ -400,6 +531,7 @@ def run_copilot(
     rows: list[dict[str, Any]],
     *,
     max_retries: int = DEFAULT_MAX_RETRIES,
+    model_name: str | None = None,
     llm_runner: LLMRunner | None = None,
 ) -> tuple[AnomalySummary, DecisionReceipt]:
     """Run the verified copilot pipeline and return (summary, receipt)."""
@@ -407,7 +539,7 @@ def run_copilot(
         "ticker": ticker.strip().upper(),
         "rows": rows,
         "max_retries": max_retries,
-        "llm_runner": llm_runner or _build_default_gemini_runner(),
+        "llm_runner": llm_runner or _build_default_gemini_runner(model_name),
     }
     final_state = _COMPILED_GRAPH.invoke(initial_state)
     return final_state["summary"], final_state["receipt"]

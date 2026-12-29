@@ -9,6 +9,7 @@ Analogy: A single-button scanner that prints both the table and the audited rece
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
 import pandas as pd
@@ -118,6 +119,16 @@ with st.sidebar:
     iv_z_thresh = st.slider("IV Z-Score Threshold", 1.0, 4.0, 2.0, 0.25)
     plain_english = st.toggle("Plain English Mode", value=True)
     include_ai_brief = st.toggle("Include AI Brief on Scan", value=True)
+    auto_gemini_model = st.toggle("Auto-discover Gemini model", value=True)
+    gemini_model: str | None = None
+    if not auto_gemini_model:
+        typed_model = st.text_input(
+            "Gemini Model Override",
+            value=os.getenv("GEMINI_MODEL", ""),
+            placeholder="e.g. gemini-3.5-flash-lite",
+        ).strip()
+        gemini_model = typed_model or None
+
     run_btn = st.button("Scan & Generate Brief", type="primary")
 
 if run_btn:
@@ -136,11 +147,11 @@ if run_btn:
             else:
                 try:
                     summary, receipt = run_copilot(ticker, records)
-                except (RuntimeError, ValueError, TypeError, KeyError, OSError) as exc:
-                    summary, receipt = _error_brief(
+                except (RuntimeError, ValueError, TypeError, KeyError, OSError):
+                    summary, receipt = run_copilot(
                         ticker,
-                        "Agent error",
-                        f"{type(exc).__name__}: {exc}",
+                        records,
+                        model_name=gemini_model,
                     )
 
             st.session_state.scan_data = {
